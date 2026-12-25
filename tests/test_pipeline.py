@@ -49,11 +49,12 @@ class LaunchTests(unittest.TestCase):
         env = dict(
             os.environ,
             RUN_DIR="./run with spaces",
-            NOISE_STEPS="0 2500",
+            NOISE_STEPS="0 4000",
             NPROC_PER_NODE="4",
             TORCHRUN="torchrun",
             NOISE_P="1.5",
         )
+        env.pop("SCHEDULER", None)
         for task in ("train", "noise"):
             args = ["bash", f"scripts/{task}.sh", "--dry-run"]
             if task == "noise":
@@ -68,8 +69,14 @@ class LaunchTests(unittest.TestCase):
                 self.assertEqual(cfg.mode, task)
                 self.assertEqual(cfg.compile, task == "train")
                 self.assertEqual(cfg.seed, 42)
+                self.assertEqual((cfg.scheduler, cfg.warmup_steps), ("wsd", 1000))
+                self.assertEqual((cfg.wsd_fract_decay, cfg.wsd_final_lr_scale), (0.1, 0.0))
+                self.assertEqual(cfg.decay_type, "linear")
+                self.assertNotIn("--final_div_factor", argv)
+                self.assertEqual(cfg.checkpoint_steps, [0, 2500, 4000, 5000, 7500, 10000])
                 if task == "noise":
-                    self.assertEqual(cfg.noise_steps, [0, 2500])
+                    self.assertEqual(cfg.noise_steps, [0, 4000])
+                    self.assertEqual(cfg.calibration_samples * 4, 8192)
                     self.assertEqual(cfg.noise_p, 1.5)
                 commands[task][cfg.opt] = (
                     cfg.results_base_folder,
@@ -91,6 +98,16 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(commands["train"], commands["noise"])
         self.assertIn("wd=0.0", commands["train"]["muon"][2])
 
+    def test_checkpoint_selection(self):
+        args = arguments(["--iterations", "10", "--checkpoint_steps", "4", "0", "4", "10"])
+        self.assertEqual(args.checkpoint_steps, [0, 4, 10])
+        self.assertEqual(args.noise_steps, args.checkpoint_steps)
+        args = arguments(["--iterations", "10", "--save_cnt", "3"])
+        self.assertEqual(args.noise_steps, [0, 5, 10])
+        for flag in ("--checkpoint_steps", "--noise_steps"):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                arguments(["--iterations", "10", flag, "11"])
+
     def test_legacy_compiled_state(self):
         model = torch.nn.Linear(2, 1)
         opt = torch.optim.SGD(model.parameters(), lr=0.01)
@@ -100,6 +117,16 @@ class LaunchTests(unittest.TestCase):
         with patch.object(torch, "load", return_value=checkpoint):
             self.assertEqual(load_checkpoint(other, opt, None, "unused", "cpu"), 5)
         torch.testing.assert_close(other.weight, model.weight)
+
+    def test_scheduler_mismatch_on_resume(self):
+        model = torch.nn.Linear(2, 1)
+        opt = torch.optim.SGD(model.parameters(), lr=0.01)
+        cosine = torch.optim.lr_scheduler.OneCycleLR(opt, 0.01, total_steps=10)
+        wsd = torch.optim.lr_scheduler.LambdaLR(opt, lambda step: 1.0)
+        for saved, requested in ((cosine, wsd), (wsd, cosine)):
+            with patch.object(torch, "load", return_value={"scheduler": saved.state_dict()}):
+                with self.assertRaisesRegex(ValueError, "original schedule"):
+                    load_checkpoint(model, opt, requested, "unused", "cpu")
 
     def test_resume_log_backup_and_no_duplicate_step(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as folder:
@@ -163,14 +190,19 @@ class LaunchTests(unittest.TestCase):
                 "2",
                 "--eval_batches",
                 "1",
-                "--save_cnt",
+                "--checkpoint_steps",
+                "0",
+                "2",
                 "3",
+                "4",
                 "--latest_ckpt_interval",
                 "2",
             ]
             with patch.dict(sys.modules, {"wandb": None, "tiktoken": None}):
                 args = arguments(common)
                 main(args)
+                self.assertTrue((args.exp_dir / "ckpts/itr_3/main.pt").is_file())
+                self.assertFalse((args.exp_dir / "ckpts/itr_1").exists())
                 train_log = args.csv_dir / "train_loss.csv"
                 before = train_log.read_text()
                 main(arguments(common))

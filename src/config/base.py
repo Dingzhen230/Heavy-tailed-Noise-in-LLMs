@@ -1,5 +1,7 @@
 import argparse
 
+import numpy as np
+
 import distributed
 
 
@@ -40,6 +42,13 @@ def parse_args(base_parser, args, namespace):
     parser.add_argument("--log_interval", default=50, type=int)
 
     # Checkpointing
+    checkpoints = parser.add_mutually_exclusive_group()
+    checkpoints.add_argument(
+        "--checkpoint_steps", type=int, nargs="+", help="Steps to save for analysis."
+    )
+    checkpoints.add_argument(
+        "--save_cnt", default=5, type=int, help="Number of equally spaced checkpoints."
+    )
     parser.add_argument("--results_base_folder", default="./exps", type=str)
     parser.add_argument("--permanent_ckpt_interval", default=0, type=int)
     parser.add_argument("--latest_ckpt_interval", default=0, type=int)
@@ -67,13 +76,13 @@ def parse_args(base_parser, args, namespace):
     # Schedule
     parser.add_argument(
         "--scheduler",
-        default="cos",
+        default="wsd",
         choices=["linear", "cos", "wsd", "none", "cos_inf"],
     )
     parser.add_argument("--final_div_factor", default=1, type=float)  # cosine and linear schedulers
     parser.add_argument("--cos_inf_steps", default=0, type=int)
-    parser.add_argument("--iterations", default=15000, type=int)
-    parser.add_argument("--warmup_steps", default=3000, type=int)
+    parser.add_argument("--iterations", default=10000, type=int)
+    parser.add_argument("--warmup_steps", default=1000, type=int)
     parser.add_argument("--lr", default=1e-3, type=float)
     # wsd
     parser.add_argument("--wsd_final_lr_scale", default=0.0, type=float)
@@ -270,13 +279,17 @@ def parse_args(base_parser, args, namespace):
 
     # noise analysis arguments
     parser.add_argument("--mode", default="train", choices=["train", "noise"])
-    parser.add_argument("--save_cnt", default=5, type=int)
-    parser.add_argument("--sample_itr", default=50, type=int)
+    parser.add_argument("--sample_itr", default=100, type=int)
     parser.add_argument("--layer_type", default="attention", choices=["attention", "embedding"])
     parser.add_argument("--noise_output_dir")
     parser.add_argument("--noise_steps", type=int, nargs="+")
     parser.add_argument("--noise_p", type=float)
-    parser.add_argument("--calibration_samples", type=int, default=1250)
+    parser.add_argument(
+        "--calibration_samples",
+        type=int,
+        default=2048,
+        help="Gradients per worker at each checkpoint.",
+    )
     parser.add_argument("--measurement_samples", type=int, default=256)
     parser.add_argument("--sample_coordinates", type=int, default=25)
     parser.add_argument("--coordinate_seed", type=int, default=42)
@@ -296,6 +309,16 @@ def parse_args(base_parser, args, namespace):
     ):
         if getattr(parsed, key) < 1:
             parser.error(f"--{key} must be positive")
+    if parsed.checkpoint_steps is None:
+        parsed.checkpoint_steps = np.linspace(
+            0, parsed.iterations, parsed.save_cnt, dtype=int
+        ).tolist()
+    parsed.checkpoint_steps = sorted(set(parsed.checkpoint_steps))
+    parsed.save_cnt = len(parsed.checkpoint_steps)
+    parsed.noise_steps = list(dict.fromkeys(parsed.noise_steps or parsed.checkpoint_steps))
+    for step in parsed.checkpoint_steps + parsed.noise_steps:
+        if not 0 <= step <= parsed.iterations:
+            parser.error(f"Checkpoint {step} must be in [0, {parsed.iterations}]")
     if parsed.noise_p is not None and not 1 < parsed.noise_p <= 2:
         parser.error("--noise_p must be in (1, 2]")
     if parsed.weight_average and (

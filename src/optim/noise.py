@@ -6,7 +6,6 @@ import warnings
 from contextlib import nullcontext
 from pathlib import Path
 
-import numpy as np
 import torch
 
 from .noise_stats import ROW_EPSILON, alpha_estimates, histogram_values, scatter_values
@@ -20,6 +19,7 @@ def _calibrate(samples, coordinates, step, cfg, world_size, master, prefix):
     if override is not None and not 1 < override <= 2:
         raise ValueError("--noise_p must satisfy 1 < p <= 2.")
     p = override if override is not None else raw
+    histogram_p = [a if override is None and a is not None and a > 0 else p for a in estimates[1:]]
     in_range = raw is not None and 1 < raw <= 2
     if master:
         metadata = {
@@ -31,6 +31,7 @@ def _calibrate(samples, coordinates, step, cfg, world_size, master, prefix):
             "alpha_raw": raw,
             "alpha_in_range": in_range,
             "alpha_by_coordinate": dict(zip(coordinates, estimates[1:])),
+            "histogram_p_by_coordinate": dict(zip(coordinates, histogram_p)),
             "alpha_block_size": block,
             "alpha_null_reason": None,
             "p": p,
@@ -55,7 +56,7 @@ def _calibrate(samples, coordinates, step, cfg, world_size, master, prefix):
             )
     if p is None or p <= 0:
         raise ValueError(f"Checkpoint {step}: alpha_raw={raw}; specify --noise_p in (1, 2].")
-    return p, raw
+    return p, raw, histogram_p
 
 
 def _write_tables(prefix, step, coordinates, hist, curves, use_wandb, p, alpha):
@@ -73,10 +74,13 @@ def _write_tables(prefix, step, coordinates, hist, curves, use_wandb, p, alpha):
         if use_wandb:
             log[path.stem] = wandb.Table(columns=columns, data=rows)
 
-    for i, key in enumerate(["v"] + [f"coordinate-{j}" for j in coordinates]):
-        name = "global" if i == 0 else f"idx_{coordinates[i - 1]}"
-        save(f"norm_{name}", ["norm_val"], hist[:, i : i + 1].tolist())
-        save(f"type_{key}", ["nabla_norm", "noise_norm", "itr"], curves[i])
+    norms, powers, residuals = hist
+    save("norm_global", ["norm_val"], norms[:, None].tolist())
+    for i, j in enumerate(coordinates):
+        rows = torch.stack((powers[:, i], residuals[:, i]), dim=1)
+        save(f"norm_idx_{j}", ["norm_val", "residual"], rows.tolist())
+    for key, curve in zip(["v"] + [f"coordinate-{j}" for j in coordinates], curves):
+        save(f"type_{key}", ["nabla_norm", "noise_norm", "itr"], curve)
     if use_wandb:
         wandb.log(log)
 
@@ -90,13 +94,10 @@ def eval_noise(
     exp_dir,
     distributed_backend,
     noise_reader,
-    save_cnt,
-    sample_idx_num=25,
-    sample_itr=50,
 ):
     """Measure each checkpoint and up to sample_itr - 1 subsequent training states."""
-    sample_itr = getattr(cfg, "sample_itr", sample_itr)
-    sample_idx_num = getattr(cfg, "sample_coordinates", sample_idx_num)
+    sample_itr = cfg.sample_itr
+    sample_idx_num = cfg.sample_coordinates
     if sample_itr < 1 or sample_idx_num < 1:
         raise ValueError("sample_itr and sample_coordinates must be positive.")
     train_reader = datareaders["train"]
@@ -110,10 +111,7 @@ def eval_noise(
     if torch.device(cfg.device).type == "cuda" and cfg.dtype != "float32":
         type_ctx = torch.amp.autocast("cuda", dtype=getattr(torch, cfg.dtype))
 
-    steps = getattr(cfg, "noise_steps", None)
-    if steps is None:
-        steps = np.linspace(0, cfg.iterations, num=save_cnt, dtype=int).tolist()
-    for step in dict.fromkeys(steps):
+    for step in cfg.noise_steps:
         if not 0 <= step <= cfg.iterations:
             raise ValueError(f"Noise checkpoint {step} is outside [0, {cfg.iterations}].")
         checkpoint = Path(exp_dir) / "ckpts" / f"itr_{step}" / "main.pt"
@@ -128,19 +126,17 @@ def eval_noise(
         for itr in range(step, stop):
             if itr != step:
                 single_step(model, opt, scheduler, train_reader, type_ctx, distributed_backend, cfg)
-            count = (
-                getattr(cfg, "calibration_samples", 1250)
-                if itr == step
-                else getattr(cfg, "measurement_samples", 256)
-            )
+            count = cfg.calibration_samples if itr == step else cfg.measurement_samples
             samples, mean = sample_gradient(
                 cfg, noise_reader, model, type_ctx, distributed_backend, count
             )
             if itr == step:
                 rng = random.Random(getattr(cfg, "coordinate_seed", 42))
                 coordinates = rng.sample(range(mean.numel()), min(sample_idx_num, mean.numel()))
-                p, alpha = _calibrate(samples, coordinates, step, cfg, world_size, master, prefix)
-                hist = histogram_values(samples, coordinates, p, cfg.device)
+                p, alpha, histogram_p = _calibrate(
+                    samples, coordinates, step, cfg, world_size, master, prefix
+                )
+                hist = histogram_values(samples, coordinates, p, cfg.device, histogram_p)
                 curves = [[] for _ in range(1 + len(coordinates))]
             values = scatter_values(samples, mean, coordinates, p)
             for curve, (x, y) in zip(curves, values):

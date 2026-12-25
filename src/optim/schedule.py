@@ -1,6 +1,40 @@
 import math
 
 import numpy as np
+from torch.optim.lr_scheduler import OneCycleLR
+
+
+class LinearWarmupLR(OneCycleLR):
+    """Warm up linearly to the peak, then apply the requested decay curve."""
+
+    def __init__(self, optimizer, max_lr, total_steps, warmup_steps, decay, final_div_factor):
+        self.warmup_steps = max(1, warmup_steps)
+        super().__init__(
+            optimizer,
+            max_lr=max_lr,
+            total_steps=total_steps,
+            pct_start=self.warmup_steps / total_steps,
+            anneal_strategy=decay,
+            cycle_momentum=False,
+            div_factor=100,
+            final_div_factor=final_div_factor,
+        )
+
+    def get_lr(self):
+        if self.last_epoch >= self.total_steps:
+            return [group["min_lr"] for group in self.optimizer.param_groups]
+        if self.last_epoch >= self.warmup_steps:
+            return super().get_lr()
+        # Update 1 uses the initial rate; update warmup_steps uses the peak.
+        t = self.last_epoch / (self.warmup_steps - 1) if self.warmup_steps > 1 else 1.0
+        return [
+            (1 - t) * group["initial_lr"] + t * group["max_lr"]
+            for group in self.optimizer.param_groups
+        ]
+
+    def load_state_dict(self, state_dict):
+        # Existing OneCycleLR checkpoints retain their original warmup on replay.
+        super().load_state_dict({"warmup_steps": 0, **state_dict})
 
 
 def cos_inf_schedule(n_iterations, n_warmup, div_factor, final_div_factor, n_inf):
@@ -42,66 +76,46 @@ def wsd_schedule(
     fract_decay=0.1,
     decay_type="linear",
 ):
-    """Warmup, hold, and decay schedule.
-    Args:
-        n_iterations: total number of iterations
-        final_lr_factor: factor by which to reduce max_lr at the end
-        warmup_fract: fraction of iterations used for warmup
-        init_div_factor: initial division factor for warmup
-        fract_decay: fraction of iterations used for decay
-    Returns:
-        schedule: a function that takes the current iteration and
-        returns the multiplicative factor for the learning rate
-    """
-    n_anneal_steps = int(fract_decay * n_iterations)
-    n_hold = n_iterations - n_anneal_steps
+    """Return WSD multipliers for LambdaLR, which calls schedule(0) before update 1."""
+    if not 0 <= n_warmup < n_iterations:
+        raise ValueError("Warmup steps must be in [0, iterations)")
+    if not 0 <= fract_decay <= 1:
+        raise ValueError("wsd_fract_decay must be in [0, 1]")
+    if not 0 <= final_lr_factor <= 1:
+        raise ValueError("wsd_final_lr_scale must be in [0, 1]")
+    if decay_type == "exp" and final_lr_factor == 0:
+        raise ValueError("Exponential decay requires a positive wsd_final_lr_scale")
+
+    decay_steps = int(fract_decay * n_iterations)
+    stable_end = n_iterations - decay_steps
+    if n_warmup > stable_end:
+        raise ValueError("WSD warmup and decay phases overlap")
 
     def schedule(step):
-        if step < n_warmup:
-            return (step / n_warmup) + (1 - step / n_warmup) / init_div_factor
-        elif step < n_hold:
+        update = step + 1
+        if update < n_warmup:
+            progress = step / (n_warmup - 1)
+            return (1 - progress) / init_div_factor + progress
+        if update <= stable_end or not decay_steps:
             return 1.0
-        elif step < n_iterations:
-            if decay_type == "linear":
-                return final_lr_factor + (1 - final_lr_factor) * (
-                    1 - (step - n_hold) / n_anneal_steps
-                )
-            elif decay_type == "exp":
-                return final_lr_factor ** ((step - n_hold) / n_anneal_steps)
-            elif decay_type == "cosine":
-                return (
-                    final_lr_factor
-                    + (1 - final_lr_factor)
-                    * (1 + math.cos(math.pi * (step - n_hold) / n_anneal_steps))
-                    * 0.5
-                )
-            elif decay_type == "miror_cosine":
-                cosine_value = (
-                    final_lr_factor
-                    + (1 - final_lr_factor)
-                    * (1 + math.cos(math.pi * (step - n_hold) / n_anneal_steps))
-                    * 0.5
-                )
-                linear_value = final_lr_factor + (1 - final_lr_factor) * (
-                    1 - (step - n_hold) / n_anneal_steps
-                )
-                return linear_value * 2 - cosine_value
-            elif decay_type == "square":
-                return final_lr_factor + (1 - final_lr_factor) * (
-                    1 - ((step - n_hold) / n_anneal_steps) ** 2
-                )
-
-            elif decay_type == "sqrt":
-                return final_lr_factor + (1 - final_lr_factor) * (
-                    1 - math.sqrt((step - n_hold) / n_anneal_steps)
-                )
-
-            else:
-                raise ValueError(
-                    f"decay type {decay_type} is not in ['cosine','miror_cosine','linear','exp','square','sqrt']"
-                )
-
-        else:
+        if update >= n_iterations:
             return final_lr_factor
+
+        progress = (update - stable_end) / decay_steps
+        if decay_type == "linear":
+            scale = 1 - progress
+        elif decay_type == "exp":
+            return final_lr_factor**progress
+        elif decay_type in ("cosine", "miror_cosine"):
+            scale = (1 + math.cos(math.pi * progress)) / 2
+            if decay_type == "miror_cosine":
+                scale = 2 * (1 - progress) - scale
+        elif decay_type == "square":
+            scale = 1 - progress**2
+        elif decay_type == "sqrt":
+            scale = 1 - math.sqrt(progress)
+        else:
+            raise ValueError(f"Unknown WSD decay type: {decay_type}")
+        return final_lr_factor + (1 - final_lr_factor) * scale
 
     return schedule

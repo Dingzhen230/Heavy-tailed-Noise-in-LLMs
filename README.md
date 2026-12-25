@@ -33,7 +33,9 @@ RUN_DIR="$RUN_DIR" bash scripts/train.sh --run adamw
 
 Replace `run-XXXXXXXX` with the printed directory name. An explicit `--resume_from` on the Python entry point takes priority over automatic resume. The loader accepts checkpoint keys from compiled and uncompiled models. When replaying from an earlier step, the logger backs up the longer CSV before it records new measurements.
 
-The global batch contains 512 sequences of 512 tokens. The scheduler warms up for 1,000 of 10,000 updates and then uses cosine decay. All six runs enable `torch.compile` and use seed 42. Set `NPROC_PER_NODE` to change the worker count while keeping the global batch fixed.
+The global batch contains 512 sequences of 512 tokens. All six runs enable `torch.compile` and use seed 42. Set `NPROC_PER_NODE` to change the worker count while keeping the global batch fixed.
+
+The default warmup–stable–decay (WSD) schedule increases the learning rate linearly from 1% of the peak on update 1 to the peak on update 1,000, holds it through update 9,000, then decays linearly to zero on update 10,000. Use a new `RUN_DIR` when changing schedules. To resume or analyze a cosine run, set `SCHEDULER=cos` for both scripts.
 
 | Optimizer | Peak base LR | Weight decay | Clip norm | Momentum or betas |
 | --- | ---: | ---: | ---: | --- |
@@ -63,13 +65,15 @@ bash scripts/noise.sh --dry-run "$RUN_DIR" all
 bash scripts/noise.sh --run "$RUN_DIR" all
 ```
 
-The training script saves five equally spaced checkpoints. To select a subset, pass a space-separated list of saved steps. For example, to measure one frozen state at initialization:
+Training saves checkpoints for analysis at steps 0, 2,500, 4,000, 5,000, 7,500 and 10,000. Set `NOISE_STEPS` to a space-separated subset of saved steps. For example, to measure the trajectories in Figures 2–3 and 7–8:
 
 ```bash
-NOISE_STEPS=0 SAMPLE_ITR=1 bash scripts/noise.sh --run "$RUN_DIR" adamw
+NOISE_STEPS="0 4000" bash scripts/noise.sh --run "$RUN_DIR" all
 ```
 
-At each checkpoint the code draws 1,250 single-sequence gradients per worker with replacement. It holds the weights fixed within each measurement and centers the gradients on the mean across all workers. By default it measures up to 100 states starting from the checkpoint, with 256 new gradients per worker at each subsequent state. The training reader resumes at the checkpoint's batch offset. Noise samples use a separate reader.
+At each checkpoint the code draws 2,048 single-sequence gradients per worker with replacement (8,192 samples on four GPUs). Set `CALIBRATION_SAMPLES` to change the per-worker count. The weights stay fixed within each measurement. Gradients are centered on the mean across all workers. The training reader resumes at the checkpoint's batch offset. Noise samples use a separate reader.
+
+By default each scatter CSV contains the checkpoint measurement and up to 99 subsequent updates, with 256 new gradients per worker at each update. Set `SAMPLE_ITR=1` to measure only a frozen checkpoint.
 
 The default exponent is the pooled log-norm tail index estimate at the checkpoint. Metadata records the raw estimate, the exponent used and all 25 sampled coordinate indices. Positive estimates outside (1, 2] trigger a warning and remain unmodified. For a fixed exponent in (1, 2], set `NOISE_P`. An undefined or nonpositive estimate requires an explicit exponent.
 
@@ -95,10 +99,12 @@ from pathlib import Path
 run = Path("results/run-XXXXXXXX")
 tables = run / "noise" / "attention"
 process_all(tables, run / "figures")
-plot_horizontal_histograms(tables, "norm_val", run / "distributions.pdf")
+plot_horizontal_histograms(tables, "norm_val", run / "distributions.pdf", step=0)
 ```
 
-The notebook plots all coordinate groups. It reports non-finite rows and non-positive log coordinates. The histogram includes all finite samples.
+The scatter plots show the updates after calibration. Use `process_all(tables, run / "figures", include_checkpoint=True)` to include the calibration point. A single-state measurement always shows the checkpoint. The notebook reports non-finite rows and non-positive log coordinates.
+
+Coordinate histograms show $|g_j-\bar g_j|^{p_j}$ for all finite samples, four coordinates per page. Each coordinate CSV contains this value in `norm_val` and the signed difference in `residual`. The exponent $p_j$ is the coordinate's estimated tail index, or the pooled estimate if the coordinate estimate is undefined or nonpositive. Setting `NOISE_P` fixes all exponents. The metadata records the exponents in `histogram_p_by_coordinate`. The scatter plots use the same $p$ on both axes, independently of the histogram exponents.
 
 W&B is optional. Install `wandb` and set `USE_WANDB=1` to enable it. The scripts respect `WANDB_MODE`. Local CSV export does not require an account.
 

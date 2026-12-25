@@ -46,6 +46,12 @@ main() {
         all|adamw|nsgd|signum|lion|muon|muonlight) ;;
         *) usage >&2; return 2 ;;
     esac
+    local -a schedule
+    case "${SCHEDULER:-wsd}" in
+        wsd) schedule=(--scheduler wsd --wsd_fract_decay 0.1 --decay_type linear --wsd_final_lr_scale 0) ;;
+        cos) schedule=(--scheduler cos --final_div_factor 1) ;;
+        *) echo "SCHEDULER must be wsd or cos" >&2; return 2 ;;
+    esac
 
     cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
     local datasets=${DATASETS_DIR:-./datasets} launcher=${TORCHRUN:-torchrun} workers=${NPROC_PER_NODE:-4}
@@ -72,14 +78,15 @@ main() {
         --dataset c4 --datasets_dir "$datasets" --seed 42 --data_seed 42
         --model base --n_layer 12 --n_head 12 --n_embd 768 --vocab_size 50304
         --batch_size 128 --acc_steps 4 --sequence_length 512 --dtype bfloat16
-        --iterations 10000 --scheduler cos --warmup_steps 1000 --final_div_factor 1
+        --iterations 10000 --warmup_steps 1000 "${schedule[@]}"
         --dropout 0.0 --log_interval 50 --eval_interval 100 --eval_batches 64
-        --latest_ckpt_interval 1000 --save_cnt 5
+        --latest_ckpt_interval 1000 --checkpoint_steps 0 2500 4000 5000 7500 10000
     )
     if [[ "$task" == train ]]; then
         common+=(--compile)
     else
         common+=(--layer_type "${LAYER_TYPE:-attention}" --sample_itr "${SAMPLE_ITR:-100}")
+        common+=(--calibration_samples "${CALIBRATION_SAMPLES:-2048}")
         if [[ -n "${NOISE_P:-}" ]]; then common+=(--noise_p "$NOISE_P"); fi
         if [[ -n "${NOISE_STEPS:-}" ]]; then
             local -a steps

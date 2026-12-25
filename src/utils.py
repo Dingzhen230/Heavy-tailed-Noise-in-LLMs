@@ -6,7 +6,7 @@ import config
 from data.utils import DataReader, get_dataset
 from optim.lion import Lion
 from optim.muon import DistributedMuon
-from optim.schedule import cos_inf_schedule, wsd_schedule
+from optim.schedule import LinearWarmupLR, cos_inf_schedule, wsd_schedule
 from optim.sign import Signum
 from optim.nsgd import NSGD
 
@@ -122,16 +122,12 @@ def get_scheduler(args, opt, group_specs):
         if not 0 <= args.warmup_steps < args.iterations:
             raise ValueError("Warmup steps must be in [0, iterations)")
         if args.scheduler in ["cos", "linear"]:
-            # initial lr is args.lr / div_factor
-            # final lr is initial_lr/final_div_factor = args.lr / div_factor / final_div_factor
-            scheduler = torch.optim.lr_scheduler.OneCycleLR(
+            scheduler = LinearWarmupLR(
                 optimizer=opt,
                 max_lr=[group.get("lr", args.lr) for group in group_specs],
                 total_steps=args.iterations,
-                pct_start=args.warmup_steps / args.iterations,
-                anneal_strategy=args.scheduler,
-                cycle_momentum=False,
-                div_factor=1e2,
+                warmup_steps=args.warmup_steps,
+                decay=args.scheduler,
                 final_div_factor=args.final_div_factor,
             )
         elif args.scheduler == "cos_inf":

@@ -1,5 +1,6 @@
 import argparse
 import io
+import math
 import unittest
 from contextlib import redirect_stderr
 from unittest.mock import patch
@@ -68,6 +69,83 @@ class MomentumTests(unittest.TestCase):
 
 
 class OptimizerConfigTests(unittest.TestCase):
+    def test_default_wsd_update_boundaries(self):
+        args = options()
+        self.assertEqual(args.scheduler, "wsd")
+        peaks = (0.001, 0.002)
+        groups = [{"params": [torch.nn.Parameter(torch.ones(1))], "lr": lr} for lr in peaks]
+        opt = torch.optim.SGD(groups)
+        scheduler = get_scheduler(args, opt, groups)
+        for update in range(1, 10001):
+            if update <= 1000:
+                scale = 0.01 + 0.99 * (update - 1) / 999
+            elif update <= 9000:
+                scale = 1.0
+            else:
+                scale = (10000 - update) / 1000
+            for group, peak in zip(opt.param_groups, peaks):
+                self.assertAlmostEqual(group["lr"], peak * scale, places=14)
+            opt.step()
+            scheduler.step()
+
+    def test_wsd_phase_overlap(self):
+        args = options("--wsd_fract_decay", "0.95")
+        opt = torch.optim.SGD([torch.nn.Parameter(torch.ones(1))], lr=args.lr)
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            get_scheduler(args, opt, opt.param_groups)
+
+    def test_linear_warmup_then_cosine_decay(self):
+        args = options("--scheduler", "cos", "--final_div_factor", "2")
+        groups = [
+            {"params": [torch.nn.Parameter(torch.ones(1))], "lr": lr} for lr in (0.001, 0.002)
+        ]
+        opt = torch.optim.SGD(groups)
+        scheduler = get_scheduler(args, opt, groups)
+        for step in range(1, 10001):
+            if step <= 1000:
+                scale = 0.01 + 0.99 * (step - 1) / 999
+            else:
+                progress = (step - 1000) / 9000
+                scale = 0.005 + 0.995 * (1 + math.cos(math.pi * progress)) / 2
+            for group, peak in zip(opt.param_groups, (0.001, 0.002)):
+                self.assertAlmostEqual(group["lr"], peak * scale, places=14)
+            opt.step()
+            scheduler.step()
+
+    def test_short_warmup_and_checkpoint_replay(self):
+        for warmup in (0, 1):
+            args = options("--scheduler", "cos", "--iterations", "5", "--warmup_steps", str(warmup))
+            groups = [{"params": [torch.nn.Parameter(torch.ones(1))]}]
+            opt = torch.optim.SGD(groups, lr=args.lr)
+            scheduler = get_scheduler(args, opt, groups)
+            self.assertEqual(opt.param_groups[0]["lr"], args.lr)
+            opt.step()
+            scheduler.step()
+            self.assertLess(opt.param_groups[0]["lr"], args.lr)
+
+        args = options("--scheduler", "cos", "--iterations", "10", "--warmup_steps", "5")
+        original = torch.optim.SGD([torch.nn.Parameter(torch.ones(1))], lr=args.lr)
+        old = torch.optim.lr_scheduler.OneCycleLR(
+            original,
+            args.lr,
+            total_steps=10,
+            pct_start=0.5,
+            cycle_momentum=False,
+            div_factor=100,
+            final_div_factor=1,
+        )
+        groups = [{"params": [torch.nn.Parameter(torch.ones(1))]}]
+        opt = torch.optim.SGD(groups, lr=args.lr)
+        scheduler = get_scheduler(args, opt, groups)
+        opt.load_state_dict(original.state_dict())
+        scheduler.load_state_dict(old.state_dict())
+        for _ in range(10):
+            self.assertEqual(scheduler.get_last_lr(), old.get_last_lr())
+            original.step()
+            old.step()
+            opt.step()
+            scheduler.step()
+
     def test_unknown_optimizer_or_inactive_option_fails(self):
         for args in (("--opt", "soap"), ("--muon_lr_factor", "0.01"), ("--bias", "invalid")):
             with self.subTest(args=args), redirect_stderr(io.StringIO()), self.assertRaises(

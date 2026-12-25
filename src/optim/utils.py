@@ -115,6 +115,14 @@ def save_checkpoint(model, opt, scheduler, itr, ckpt_dir: Path):
 def load_checkpoint(model, opt, scheduler, ckpt_path, device):
     model = unwrap_model(model)
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+    if scheduler is not None:
+        saved = ckpt["scheduler"]
+        is_lambda = isinstance(scheduler, torch.optim.lr_scheduler.LambdaLR)
+        if saved is None or is_lambda != ("lr_lambdas" in saved):
+            raise ValueError(
+                "Checkpoint and requested learning-rate schedules differ. "
+                "Use the original schedule (SCHEDULER=cos for cosine runs) or a new RUN_DIR."
+            )
     state = ckpt["model"]
     expected = model.state_dict().keys()
     while state and state.keys() != expected:

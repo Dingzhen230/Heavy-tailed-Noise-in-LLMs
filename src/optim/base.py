@@ -71,7 +71,7 @@ def eval_and_log(tokens, curr_iter, epoch, model, val_reader, type_ctx, cfg, met
     raw_model.train()
 
 
-def train(model, opt, datareaders, scheduler, exp_dir, distributed_backend, save_cnt, cfg):
+def train(model, opt, datareaders, scheduler, exp_dir, distributed_backend, cfg):
     master = distributed_backend.is_master_process()
     not_compiled_model = model
     if cfg.compile:
@@ -137,7 +137,7 @@ def train(model, opt, datareaders, scheduler, exp_dir, distributed_backend, save
     metrics = MetricLog(cfg.csv_dir, curr_iter if cfg.resume_from else None) if master else None
     ws = distributed_backend.get_world_size()
     tokens_per_step = ws * cfg.acc_steps * cfg.sequence_length * cfg.batch_size
-    noise_steps = set(np.linspace(0, cfg.iterations, num=save_cnt, dtype=int))
+    checkpoint_steps = set(cfg.checkpoint_steps)
     grad_norms = []
     model.train()
 
@@ -149,7 +149,7 @@ def train(model, opt, datareaders, scheduler, exp_dir, distributed_backend, save
             curr_iter % cfg.latest_ckpt_interval == 0 or curr_iter == cfg.iterations
         ):
             destinations.append("latest")
-        if curr_iter in noise_steps:
+        if curr_iter in checkpoint_steps:
             destinations.append(f"itr_{curr_iter}")
         for name in destinations:
             ckpt_dir = exp_dir / "ckpts" / name

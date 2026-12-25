@@ -9,7 +9,7 @@ import torch.multiprocessing as mp
 from torch.nn.parallel import DistributedDataParallel
 
 from optim.metrics import global_loss
-from optim.noise_stats import row_scales, scatter_values
+from optim.noise_stats import histogram_values, row_scales, scatter_values
 from optim.utils import load_checkpoint, save_checkpoint
 
 
@@ -25,6 +25,10 @@ def exercise_ranks(rank, folder):
     try:
         loss = torch.tensor(3.0 if rank == 0 else 7.0)
         assert global_loss(loss, 2) == 2.5
+        local = torch.tensor([-2.0, 1.0] if rank == 0 else [3.0, -2.0]).reshape(2, 1, 1)
+        _, powers, signed = histogram_values(local, [0], 1.5, "cpu", [2.0])
+        assert signed.flatten().tolist() == [-2, 1, 3, -2]
+        assert powers.flatten().tolist() == [4, 1, 9, 4]
         for swap in (False, True):
             scale = (1.0, 4.0)[rank ^ swap]
             samples = torch.tensor([scale, -scale]).reshape(2, 1, 1)

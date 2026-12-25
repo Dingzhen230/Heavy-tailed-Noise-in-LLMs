@@ -49,8 +49,8 @@ def alpha_estimates(samples, coordinates, device):
     return estimates, block
 
 
-def histogram_values(samples, coordinates, p, device):
-    """Small gather: one global norm and signed coordinate residuals per sample."""
+def histogram_values(samples, coordinates, p, device, histogram_p):
+    """Gather norms and signed residuals, then compute each coordinate's error power."""
     flat = samples.flatten(1)
     norms = torch.cat([torch.linalg.vector_norm(x.double(), ord=p, dim=1) for x in _chunks(flat)])
     values = torch.cat((norms[:, None], flat[:, coordinates]), dim=1)
@@ -59,7 +59,12 @@ def histogram_values(samples, coordinates, p, device):
         gathered = [torch.empty_like(values) for _ in range(dist.get_world_size())]
         dist.all_gather(gathered, values)
         values = torch.cat(gathered)
-    return values.cpu()
+    values = values.cpu()
+    residuals = values[:, 1:]
+    powers = residuals.abs().pow(residuals.new_tensor(histogram_p))
+    if not torch.isfinite(powers).all():
+        raise FloatingPointError("Non-finite coordinate histogram; check the estimated powers.")
+    return values[:, 0], powers, residuals
 
 
 def row_scales(samples, p, device, eps=ROW_EPSILON):

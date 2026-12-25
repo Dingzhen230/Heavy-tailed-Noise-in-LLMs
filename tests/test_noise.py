@@ -102,10 +102,26 @@ class NoiseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "--noise_p"):
             noise._calibrate(samples, [0], 0, cfg, 1, False, "unused")
         cfg.noise_p = 1.4
-        self.assertEqual(noise._calibrate(samples, [0], 0, cfg, 1, False, "unused"), (1.4, None))
+        self.assertEqual(
+            noise._calibrate(samples, [0], 0, cfg, 1, False, "unused"), (1.4, None, [1.4])
+        )
         cfg.noise_p = None
         with patch.object(noise, "alpha_estimates", return_value=([2.1, None], 2)):
-            self.assertEqual(noise._calibrate(samples, [0], 0, cfg, 1, False, "unused"), (2.1, 2.1))
+            self.assertEqual(
+                noise._calibrate(samples, [0], 0, cfg, 1, False, "unused"), (2.1, 2.1, [2.1])
+            )
+
+    def test_coordinate_histograms_use_individual_powers_without_filtering(self):
+        samples = torch.tensor([[1.0, 2.0, 0.0], [-1.0, -2.0, 0.0]]).reshape(2, 3, 1)
+        cfg = SimpleNamespace(device="cpu", noise_p=None)
+        estimates = [1.6, 1.8, 0.9, None]
+        coords = [1, 0, 2]
+        with patch.object(noise, "alpha_estimates", return_value=(estimates, 2)):
+            p, _, exponents = noise._calibrate(samples, coords, 0, cfg, 1, False, "unused")
+        self.assertEqual(exponents, [1.8, 0.9, 1.6])
+        _, powers, residuals = noise_stats.histogram_values(samples, coords, p, "cpu", exponents)
+        torch.testing.assert_close(residuals, samples[:, coords, 0].double())
+        torch.testing.assert_close(powers, residuals.abs().pow(residuals.new_tensor(exponents)))
 
     def test_replay_csv_and_final_checkpoint(self):
         cfg = SimpleNamespace(
@@ -149,7 +165,7 @@ class NoiseTests(unittest.TestCase):
         ) as sample, patch.object(
             noise, "single_step"
         ) as advance:
-            noise.eval_noise(None, None, {"train": train}, None, cfg, ".", backend, None, 2)
+            noise.eval_noise(None, None, {"train": train}, None, cfg, ".", backend, None)
         self.assertEqual([c.args[0] for c in train.set_step.call_args_list], [12, 15])
         self.assertEqual([c.args[-1] for c in sample.call_args_list], [4, 2, 4])
         advance.assert_called_once()
@@ -165,5 +181,8 @@ class NoiseTests(unittest.TestCase):
                 self.assertEqual([int(row[2]) for row in rows[1:]], list(range(step, 6)))
             for j in (0, 1):
                 hist = read(f"{prefix}norm_idx_{j}_itr_{step}.csv")
-                self.assertEqual(hist[0], ["norm_val"])
-                self.assertEqual([float(row[0]) for row in hist[1:]], samples[:, j, 0].tolist())
+                self.assertEqual(hist[0], ["norm_val", "residual"])
+                self.assertEqual(meta["histogram_p_by_coordinate"][str(j)], 1.5)
+                self.assertEqual([float(row[1]) for row in hist[1:]], samples[:, j, 0].tolist())
+                for value, raw in hist[1:]:
+                    self.assertAlmostEqual(float(value), abs(float(raw)) ** 1.5)

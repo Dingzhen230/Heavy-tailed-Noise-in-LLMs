@@ -25,8 +25,7 @@ def prepare_run(args):
             if args.noise_output_dir
             else root / "noise" / args.layer_type
         )
-        steps = args.noise_steps or np.linspace(0, args.iterations, args.save_cnt, dtype=int)
-        for step in steps:
+        for step in args.noise_steps:
             path = args.exp_dir / "ckpts" / f"itr_{step}" / "main.pt"
             if not path.is_file():
                 raise FileNotFoundError(f"Missing checkpoint: {path}")
@@ -63,7 +62,7 @@ def run(args, backend, tracker):
     opt = get_opt(args, model, groups)
     scheduler = get_scheduler(args, opt, groups)
     if args.mode == "train":
-        stats = train(model, opt, readers, scheduler, args.exp_dir, backend, args.save_cnt, args)
+        stats = train(model, opt, readers, scheduler, args.exp_dir, backend, args)
         if backend.is_master_process():
             stats["args"] = vars(args)
             with (args.exp_dir / "summary.json").open("w", encoding="utf-8") as stream:
@@ -87,7 +86,6 @@ def run(args, backend, tracker):
             cfg=args,
             exp_dir=args.exp_dir,
             distributed_backend=backend,
-            save_cnt=args.save_cnt,
             noise_reader=noise_reader,
         )
 
