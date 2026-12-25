@@ -1,86 +1,114 @@
-# Heavy-tailed-Noise-in-LLMs
-This is the experiment code for [Sign-based Optimizers Are Effective Under Heavy-tailed Noise](https://arxiv.org/abs/2602.07425)
+# Heavy-tailed noise in language model training
 
-## Quickstart 
+Experiments for [Sign-Based Optimizers Are Effective Under Heavy-Tailed Noise](https://arxiv.org/abs/2602.07425).
+The scripts train a 124M-parameter GPT model on English C4 and measure gradient noise at saved model states.
 
-To reproduce our results, you can follow the routine here:
+## Setup
 
-1. clone our repo
-
-```sh
-git clone https://github.com/Dingzhen230/Heavy-tailed-Noise-in-LLMs.git
-cd Heavy-tailed-Noise-in-LLMs
-```
-
-2. Create a conda environment and install dependencies:
-
-```sh
-conda create -n env python=3.10
-conda activate env
-pip install -r requirements.txt
-```
-
-3. Get the C4 dataset ready for training
-
-```sh
-mkdir datasets
-python ./src/data/c4.py
-```
-
-> Note that since training a 124m nanoGPT with 20x tokens only consume a small portion of C4 dataset, we only download and tokenize part of the full dataset. But we are sure that similar results would be observed if you run on full C4 dataset.
-
-4. Pretrain nanoGPT with all the optimizers:
-
-```sh
-mkdir results
-bash ./scripts/train_all.sh
-```
-
-This procedure will pretrain nanoGPT with all the optimizers(Adam, Muon, Muonlight, SignSGD, Lion) and get the ckpts ready for noise analysis in `./results`
-
-5. Analyse the noise and gradient during training:
-
-```sh
-bash ./scripts/noise.sh
-```
-
-This procedure will load each ckpt, iterate several steps, and at each step the code will estimate the expectation of $g - \nabla f$, and then record the relationship between $\lVert \nabla f(x_i) \rVert^p$ and $\lVert g_i - \nabla f(x_i) \rVert^p$
-
-6. Produce the plot
-
-Download all the csv files of your wandb runs, then use the `process_all` function in `plot/plot_fig.ipynb` to produce the result.
-
-We've conducted expriment on the parameters at the `c_attn` of nanoGPT, and validated our noise model proposed in the article that there exists a linear relationship between $\lVert \nabla f(x_i) \rVert^p$ and $\lVert g_i - \nabla f(x_i) \rVert^p$:
-
-![result](plot/4c_itr_0.png)
-
-## Parameters
-
-Here are the possible parameters you can use for noise analysis:
-
-```python
-# --- noise --- #
-parser.add_argument("--mode", default="train", type=str) # training or noise analyse
-parser.add_argument("--save_cnt", default=5, type=int) # Count of ckpts saved during training
-parser.add_argument("--sample_itr", default=50, type=int) # How many iterations you want to test at each ckpt
-parser.add_argument("--layer_type", default="attn", type=str) # which layer's gradient to fetch, attention or embedding
-```
-
-For more detailed parameters setting for model pretraining, you can refer to `src/config/base.py`, or `README` in [llm-optimizer-benchmark](https://github.com/epfml/llm-optimizer-benchmark)
-
-## Using WandB
-
-The project relies on wandb to save the outcome and record the results. You need to give your wandb authorize key in order to send the data to your wandb account. If you start jobs on a server without access to prompt, then you can set the `WANDB_API_KEY` variable within your script:
+Run the commands from the root of this checkout. The default training recipe uses four CUDA GPUs with bfloat16 support, NCCL and PyTorch compilation. Install a CUDA-compatible PyTorch build for your machine.
 
 ```bash
-# this is a script that could be executed on a server
-pip install -r requirements.txt # install req.
-export WANDB_API_KEY="put your authorize key here, to find it: https://wandb.ai/authorize"
+conda create -n gradient-noise python=3.11
+conda activate gradient-noise
+python -m pip install -r requirements.txt
+python src/data/c4.py --datasets_dir ./datasets
+```
+
+The data script tokenizes the first 4 million English C4 documents with the GPT-2 tokenizer. It holds out 0.01% of these documents for validation. It reuses `datasets/c4/train.bin` and `datasets/c4/val.bin` if both exist. Set `DATASETS_DIR` to use another data directory.
+
+## Train
+
+```bash
+bash scripts/train.sh --dry-run
+bash scripts/train.sh --check
+bash scripts/train.sh --run all
+```
+
+Without arguments the launcher prints commands only. Replace `all` with a single optimizer to train just that model. Training prints a new `RUN_DIR` under `RESULTS_DIR` (default: `./results`). Keep this path for analysis. To resume an interrupted run, pass its directory explicitly:
+
+```bash
+RUN_DIR=./results/run-XXXXXXXX
+RUN_DIR="$RUN_DIR" bash scripts/train.sh --run adamw
+```
+
+Replace `run-XXXXXXXX` with the printed directory name. An explicit `--resume_from` on the Python entry point takes priority over automatic resume. The loader accepts checkpoint keys from compiled and uncompiled models. When replaying from an earlier step, the logger backs up the longer CSV before it records new measurements.
+
+The global batch contains 512 sequences of 512 tokens. The scheduler warms up for 1,000 of 10,000 updates and then uses cosine decay. All six runs enable `torch.compile` and use seed 42. Set `NPROC_PER_NODE` to change the worker count while keeping the global batch fixed.
+
+| Optimizer | Peak base LR | Weight decay | Clip norm | Momentum or betas |
+| --- | ---: | ---: | ---: | --- |
+| adamw | 0.001 | 0.1 | 0.5 | 0.9, 0.999 |
+| nsgd | 0.001 | 0.1 | 0.5 | 0.9 |
+| signum | 0.001 | 0.1 | 0.5 | 0.9 |
+| lion | 0.001 | 0.1 | 0.5 | 0.92, 0.95 |
+| muon | 0.002 | 0 | 1.0 | 0.95, no Nesterov |
+| muonlight | 0.002 | 0.1 | 0.5 | 0.95, Nesterov |
+
+Signum (momentum SignSGD), Lion and NSGD initialize momentum from the first gradient. NSGD divides the momentum vector by its global Euclidean norm across parameter tensors, as in Algorithm 5. A zero vector gives a zero direction.
+
+Muon and Muonlight use five Newton–Schulz iterations. Their matrix step uses the base rate times `0.2 * sqrt(max(rows, columns))`. Vectors and matrices with at least 10,000 rows use the auxiliary AdamW update with betas (0.9, 0.99). The decay column applies to the decay group only.
+
+Each training loss is the mean over all workers and accumulation microsteps for that logged update. The report plots every logged step and compares runs at the last common step for each metric.
+
+```bash
+python plot/show_result.py "$RUN_DIR" --output "$RUN_DIR/training.pdf"
+```
+
+## Measure gradient noise
+
+Use the same run directory and optimizer selection as in training. The default target is the middle attention block's `c_attn` weight. Set `LAYER_TYPE=embedding` for a fixed sample of up to 2,048 token-embedding rows.
+
+```bash
+bash scripts/noise.sh --dry-run "$RUN_DIR" all
+bash scripts/noise.sh --run "$RUN_DIR" all
+```
+
+The training script saves five equally spaced checkpoints. To select a subset, pass a space-separated list of saved steps. For example, to measure one frozen state at initialization:
+
+```bash
+NOISE_STEPS=0 SAMPLE_ITR=1 bash scripts/noise.sh --run "$RUN_DIR" adamw
+```
+
+At each checkpoint the code draws 1,250 single-sequence gradients per worker with replacement. It holds the weights fixed within each measurement and centers the gradients on the mean across all workers. By default it measures up to 100 states starting from the checkpoint, with 256 new gradients per worker at each subsequent state. The training reader resumes at the checkpoint's batch offset. Noise samples use a separate reader.
+
+The default exponent is the pooled log-norm tail index estimate at the checkpoint. Metadata records the raw estimate, the exponent used and all 25 sampled coordinate indices. Positive estimates outside (1, 2] trigger a warning and remain unmodified. For a fixed exponent in (1, 2], set `NOISE_P`. An undefined or nonpositive estimate requires an explicit exponent.
+
+Following Appendix F.5, the two coordinate axes use the same power $p$. For centered matrix samples $N_b$ with $n$ columns, the diagonal weight for each row is
+
+$$
+v_i = \left(\frac{1}{Bn}\sum_{b=1}^B\sum_{j=1}^n |N_{b,ij}|^p\right)^{1/p} + 10^{-8}.
+$$
+
+Here $B$ counts samples across all workers. Each worker uses the same row weights. The matrix plot compares the nuclear norm of the mean gradient raised to $p$ with
+
+$$
+\frac{1}{B}\sum_{b=1}^B\left[\left(\sum_i v_i\right)\left(\sum_{i,j}\frac{|N_{b,ij}|^2}{v_i}\right)\right]^{p/2}.
+$$
+
+## Plot and test
+
+Tables and metadata are local by default. Install Jupyter to run [the notebook](plot/plot_fig.ipynb), execute its cells, then pass the appropriate directory:
+
+```python
+from pathlib import Path
+
+run = Path("results/run-XXXXXXXX")
+tables = run / "noise" / "attention"
+process_all(tables, run / "figures")
+plot_horizontal_histograms(tables, "norm_val", run / "distributions.pdf")
+```
+
+The notebook plots all coordinate groups. It reports non-finite rows and non-positive log coordinates. The histogram includes all finite samples.
+
+W&B is optional. Install `wandb` and set `USE_WANDB=1` to enable it. The scripts respect `WANDB_MODE`. Local CSV export does not require an account.
+
+Run the CPU tests from the repository root without downloading C4:
+
+```bash
+PYTHONPATH=src python -m unittest discover -s tests -v
 ```
 
 ## Reference
-If you find our work helpful, feel free to cite
-
 ```bibtex
 @article{yu2026signheavytails,
   title={Sign-Based Optimizers Are Effective Under Heavy-Tailed Noise},
@@ -92,8 +120,8 @@ If you find our work helpful, feel free to cite
 
 ## Acknowledgements
 
-This project is heavily based on [llm-optimizer-benchmark](https://github.com/epfml/llm-optimizer-benchmark).
+The training code builds on [llm-optimizer-benchmark](https://github.com/epfml/llm-optimizer-benchmark). The tail index estimator follows [sgd_tail_index](https://github.com/umutsimsekli/sgd_tail_index).
 
-The tail-index estimator `alpha_estimator` is borrowed from [sgd_tail_index](https://github.com/umutsimsekli/sgd_tail_index)
+## License
 
-We gratefully acknowledge their work and contributions to the open-source community.
+The original code in this repository is licensed under the [Apache License, Version 2.0](LICENSE). Third-party components retain their respective licenses. See [third-party notices](THIRD_PARTY_NOTICES.md) for details.

@@ -4,9 +4,7 @@ from string import ascii_letters, digits, punctuation
 import numpy as np
 import requests
 
-_char_decode = dict(
-    enumerate(sorted(set(ascii_letters + digits + punctuation + " \n")))
-)
+_char_decode = dict(enumerate(sorted(set(ascii_letters + digits + punctuation + " \n"))))
 _char_encode = {char: i for i, char in _char_decode.items()}
 
 
@@ -21,15 +19,14 @@ def get_shakespeare_data(datasets_dir):
     train_path = os.path.join(DATA_PATH, f"train.npy")
     test_path = os.path.join(DATA_PATH, f"test.npy")
 
-    # if path is not even there, download all data
-    if not os.path.exists(DATA_PATH):
+    if not os.path.isfile(raw_path) and not all(map(os.path.isfile, (train_path, test_path))):
         print("Downloading raw Shakespeare texts")
-        # url = "https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt"
-        url = "https://raw.fastgit.org/karpathy/char-rnn/master/data/tinyshakespeare/input.txt"
+        url = "https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt"
         os.makedirs(DATA_PATH, exist_ok=True)
-        text = requests.get(url, timeout=60).text
+        response = requests.get(url, timeout=60)
+        response.raise_for_status()
         with open(raw_path, "w+", encoding="utf8") as f:
-            f.write(text)
+            f.write(response.text)
 
     # attempt to find cached version for current tokenizer
     if not os.path.exists(train_path) or not os.path.exists(test_path):

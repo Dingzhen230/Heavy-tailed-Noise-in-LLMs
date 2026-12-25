@@ -8,8 +8,8 @@ https://github.com/huggingface/transformers/blob/main/src/transformers/models/gp
 """
 
 import math
+from functools import cached_property
 
-import tiktoken
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
@@ -157,7 +157,6 @@ class GPTBase(nn.Module):
         assert config.vocab_size is not None
         assert config.sequence_length is not None
         self.config = config
-        self.tokenizer = tiktoken.get_encoding("gpt2")
 
         self.transformer = nn.ModuleDict(
             dict(
@@ -170,10 +169,6 @@ class GPTBase(nn.Module):
         )
 
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
-        # with weight tying when using torch.compile() some warnings get generated:
-        # "UserWarning: functional_call was passed multiple values for tied weights.
-        # This behavior is deprecated and will be an error in future versions"
-        # not 100% sure what this is, so far seems to be harmless. TODO investigate
         if not config.untied_embeds:
             self.transformer.wte.weight = (
                 self.lm_head.weight
@@ -380,7 +375,6 @@ class GPTBase(nn.Module):
     ):
         paths = model_path.split(",")
         if len(paths) == 1:
-            # TODO: with distributed?
             loaded_state = torch.load(
                 str(model_path + "/ckpt.pt"),
                 map_location=torch.device(self.config.device),
@@ -505,6 +499,12 @@ class GPTBase(nn.Module):
             idx = torch.cat((idx, idx_next), dim=1)
 
         return idx
+
+    @cached_property
+    def tokenizer(self):
+        import tiktoken
+
+        return tiktoken.get_encoding("gpt2")
 
     @torch.no_grad()
     def generate_from_string(self, in_str, max_new_tokens, temperature=1.0, top_k=None):

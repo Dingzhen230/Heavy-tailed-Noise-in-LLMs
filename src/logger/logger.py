@@ -6,7 +6,6 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-import wandb
 
 
 class DynamicsLogger:
@@ -27,7 +26,6 @@ class DynamicsLogger:
             # At iterX change interval to intervalX
             self.interval = cfg["interval"][0][1]
 
-        # TODO: Add default cfg here once tested
         self.cfg = copy.deepcopy(cfg)
         if self.cfg["disk_stats"] == "all":
             self.cfg["disk_stats"] = self.cfg["stats"]
@@ -36,15 +34,6 @@ class DynamicsLogger:
 
         self.stats = defaultdict(lambda: defaultdict(list))
         self.reducers = defaultdict(lambda: "rms")
-        self.reducers.update(
-            {
-                # Make sure any signed stats are not reduced with RMS!
-                # 'layer_cos_gradient_angle': 'mean',
-                # 'neuron/cos_gradient_angle': 'mean',
-                # 'vector/values': 'mean',
-                # 'vector/update_values': 'mean',
-            }
-        )
 
         # Wrap the step method of the optimizer
         self.optimizer.original_step = self.optimizer.step
@@ -261,14 +250,13 @@ class DynamicsLogger:
                     mean_neuron_alignment
                 )
 
-        # TODO: Log averages for scalar vectors
         if "scalar_rms" in requested_stats:
             for name, pre_param in pre_params.items():
                 if pre_param.dim() >= 2:
                     # Only scalars and scalar vectors
                     continue
 
-                self.stats["scalar_rms"][name].append((param**2).mean().sqrt())
+                self.stats["scalar_rms"][name].append((pre_param**2).mean().sqrt())
 
         if "scalar_update_rms" in requested_stats:
             for name, pre_param in pre_params.items():
@@ -289,12 +277,6 @@ class DynamicsLogger:
 
                 self.stats["scalar_grad_rms"][name].append((grad**2).mean().sqrt())
 
-        # Could add similar per elements histograms for the following:
-        # scalar_value
-        # scalar_update_value
-        # scalar_grad_value
-
-        # More obscure metrics below, only used in select experiments
         if {
             "layer_mean_second_grad_moment",
             "neuron_mean_second_grad_moment",
@@ -472,6 +454,7 @@ class DynamicsLogger:
             self.free_buffers("disk")
 
     def log_to_wandb(self, free_buffers=True):
+        import wandb
         # Assume stats are logged as a list of tensors for each stat
         # Reducer can be individual samples (i.e. the first) or mean
 
@@ -505,17 +488,13 @@ class DynamicsLogger:
                 out_dict[f"{stat_name}/{param_name}"] = values
 
         if not self.wandb_setup_complete:
-            # For whatever reason using globs at init doesn't work
             wandb.define_metric("iter")
             for stat in out_dict:
                 wandb.define_metric(stat, step_metric="iter")
             self.wandb_setup_complete = True
 
         out_dict["iter"] = self.iteration - (T_wandb - 1) * self.interval
-        wandb.log(
-            data=out_dict,
-            # step=self.iteration-(T_wandb-1)*self.interval
-        )
+        wandb.log(data=out_dict)
 
         if free_buffers:
             self.free_buffers("wandb")

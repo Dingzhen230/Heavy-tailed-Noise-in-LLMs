@@ -1,95 +1,45 @@
-from typing import Dict
-
 import torch
 
 
 class NSGD(torch.optim.Optimizer):
-    def __init__(
-        self,
-        params,
-        lr=1e-3,
-        momentum=0,
-        weight_decay=0,
-    ):
-        if lr < 0.0:
+    """Normalize the full momentum vector after the gradient EMA (Algorithm 5)."""
+
+    def __init__(self, params, lr=1e-3, momentum=0, weight_decay=0):
+        if lr < 0:
             raise ValueError(f"Invalid learning rate: {lr}")
-        if momentum < 0.0:
+        if not 0 <= momentum < 1:
             raise ValueError(f"Invalid momentum value: {momentum}")
-        if weight_decay < 0.0:
+        if weight_decay < 0:
             raise ValueError(f"Invalid weight_decay value: {weight_decay}")
-
-        defaults = dict(
-            lr=lr,
-            momentum=momentum,
-            weight_decay=weight_decay,
-        )
-        super().__init__(params, defaults)
-
-    def __setstate__(self, state):
-        super().__setstate__(state)
-
-    @torch.no_grad()
-    def _init_state(self, example, state=None):
-        assert isinstance(example, torch.Tensor)
-        assert isinstance(state, Dict) or state is None
-        if state is None:
-            state = {}
-        state["step"] = 0
-        state["momentum_buffer"] = torch.clone(example).detach()
-        return state
-
-    @torch.no_grad()
-    def _compute_update(
-        self, grad, state, lr, momentum, **kwargs
-    ):
-        scale = grad.norm(2) + 1e-8
-        grad = grad / scale
-
-        if momentum != 0:  # Signum check
-            buf = state["momentum_buffer"]
-            buf.mul_(momentum).add_(grad, alpha=1 - momentum)
-            grad = buf
-
-        return grad * (-lr)
+        super().__init__(params, dict(lr=lr, momentum=momentum, weight_decay=weight_decay))
 
     @torch.no_grad()
     def step(self, closure=None):
-        """Performs a single optimization step.
-
-        Args:
-            closure (Callable, optional): A closure that reevaluates the model
-                and returns the loss.
-        """
         loss = None
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
 
+        updates = []
         for group in self.param_groups:
+            beta = group["momentum"]
             for p in group["params"]:
                 if p.grad is None:
                     continue
-
-                grad = p.grad
                 state = self.state[p]
+                if "momentum_buffer" not in state:
+                    state["momentum_buffer"] = p.grad.clone()
+                else:
+                    state["momentum_buffer"].lerp_(p.grad, 1 - beta)
+                updates.append((p, state["momentum_buffer"], group))
 
-                if group["weight_decay"] != 0:
-                    p.mul_(1 - group["lr"] * group["weight_decay"])
-
-                if len(state) == 0:
-                    self._init_state(example=p, state=state)
-                    if not group["momentum"]:
-                        state.pop("momentum_buffer", None)
-
-                state["step"] += 1
-
-                update = self._compute_update(
-                    grad,
-                    state,
-                    group["lr"],
-                    group["momentum"],
-                )
-
-                p.add_(update)
-
+        if updates:
+            lengths = torch.stack([torch.linalg.vector_norm(m) for _, m, _ in updates])
+            norm = torch.linalg.vector_norm(lengths)
+            denominator = torch.where(norm == 0, torch.ones_like(norm), norm)
+            for p, momentum, group in updates:
+                lr = group["lr"]
+                if group["weight_decay"]:
+                    p.mul_(1 - lr * group["weight_decay"])
+                p.addcdiv_(momentum, denominator, value=-lr)
         return loss

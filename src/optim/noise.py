@@ -1,199 +1,151 @@
-from contextlib import nullcontext
-import math
-
-import torch
-import torch.distributed as dist
-import wandb
-import numpy as np
+import csv
+import json
 import random
+import re
+import warnings
+from contextlib import nullcontext
+from pathlib import Path
 
-from .utils import load_checkpoint, grad_shape, sample_gradient, gather_alpha, alpha_estimator, \
-    nuclear_norm_of_positive_diagonal_matrix, produce_v, single_step, compute_heavy_tail_norm
+import numpy as np
+import torch
 
-
-def eval_noise(model, opt, datareaders, scheduler, cfg, exp_dir, distributed_backend, noise_reader, save_cnt, sample_idx_num = 25, sample_itr = 50):
-    if cfg.sample_itr:
-        sample_itr = cfg.sample_itr
-    train_reader, val_reader = datareaders["train"], datareaders["val"]
-
-    log_dict : dict= {}
-
-    if "cuda" in cfg.device:
-        type_ctx = torch.amp.autocast(
-            device_type="cuda",
-            dtype={
-                "float32": torch.float32,
-                "float16": torch.float16,
-                "bfloat16": torch.bfloat16,
-            }[cfg.dtype],
-        )
-    else:
-        type_ctx = nullcontext()
-
-    noise_analysis_steps = np.linspace(0, cfg.iterations, num=save_cnt, dtype=int).tolist()
-    # noise_analysis_steps = [0]
-    sample_indexes = None
-
-    for step in noise_analysis_steps:
-        ckpt_dir = exp_dir / "ckpts" / f"itr_{step}"
-        if not ckpt_dir.exists():
-            print("no checkpoint found at {}".format(ckpt_dir))
-            raise ValueError
-
-        load_checkpoint(model, opt, scheduler, ckpt_dir / "main.pt", cfg.device)
-
-        model.eval()
-        device = cfg.device
-        is_master : bool = distributed_backend.is_master_process()
-
-        ori_shape = grad_shape(cfg, model, noise_reader, device, type_ctx, distributed_backend)
-        M = ori_shape[0] * ori_shape[1]
-
-        noise_at_ckpt , nabla_at_ckpt = sample_gradient(cfg = cfg,
-                                       M = M,
-                                       device = device,
-                                       noise_reader = noise_reader,
-                                       model = model ,
-                                       distributed_backend = distributed_backend ,
-                                       type_ctx = type_ctx,
-                                       sample_per_rank = 1250)
-
-        local_alpha_at_ckpt : torch.Tensor = alpha_estimator(noise_at_ckpt)
-        # print(f"local alpha of rank {dist.get_rank()} at iteration {step} : {local_alpha_at_ckpt}")
-        avg_alpha_at_ckpt : float = gather_alpha(local_alpha_at_ckpt, distributed_backend, device)
-
-        step_name = f"{step}"
-
-        noise_norm : torch.Tensor= noise_at_ckpt.norm(p=avg_alpha_at_ckpt, dim=1).to(device)
-
-        coordinate_norms : dict = {}
-        coordinate_alphas : dict = {}
-        N, d = noise_at_ckpt.shape
-
-        if sample_indexes is None:
-            random.seed(42)
-            sample_indexes = random.sample(range(0, d), sample_idx_num)
-            # print("sample_indexes:", sample_indexes)
-
-        for sample_idx in sample_indexes:
-            coordinate_noise_at_ckpt = noise_at_ckpt[:, sample_idx].reshape(-1, 1)
-            coordinate_alpha_at_ckpt = alpha_estimator(coordinate_noise_at_ckpt)
-            avg_coordinate_alpha_at_ckpt = gather_alpha(coordinate_alpha_at_ckpt, distributed_backend, device)
-            coordinate_alphas[sample_idx] = avg_coordinate_alpha_at_ckpt
-
-            if avg_coordinate_alpha_at_ckpt < 1.1:
-                coordinate_norms[sample_idx] = torch.abs(coordinate_noise_at_ckpt) ** avg_coordinate_alpha_at_ckpt
-                
+from .noise_stats import ROW_EPSILON, alpha_estimates, histogram_values, scatter_values
+from .utils import load_checkpoint, sample_gradient, single_step
 
 
-        m, n = ori_shape
-        nuclear_norm_of_v = 0
-        noise_in_matrix = noise_at_ckpt.reshape(N, m, n).detach().cpu()
-        v = produce_v(noise_in_matrix, avg_alpha_at_ckpt)
-        nuclear_norm_of_v = nuclear_norm_of_positive_diagonal_matrix(v)
-        del noise_in_matrix
-
-        log_dict["alpha"] = avg_alpha_at_ckpt
-        log_dict["step"] = step
-
-        del noise_at_ckpt, nabla_at_ckpt
-        coordinate_noise_data = {}
-
-        if step == cfg.iterations:
-            continue
-
-        for sample_idx in sample_indexes:
-            coordinate_noise_data[sample_idx] = []
-        v_noise_data = []
-        curr_step = step
-
-        # inspect $sample_itr further and get the relationship between E ||g|| ~ || \nabla F ||
-        for itr_step in range(1, sample_itr):
-            curr_step += 1
-            single_step(model, opt, scheduler, train_reader, type_ctx, distributed_backend, cfg)
-            model.eval()
-            noise, nabla = sample_gradient(M = M,
-                                           cfg = cfg,
-                                           device = device,
-                                           noise_reader = noise_reader,
-                                           model = model ,
-                                           distributed_backend = distributed_backend ,
-                                           type_ctx = type_ctx,
-                                           sample_per_rank = 256)
-
-            for sample_idx in sample_indexes:
-                coordinate_noise = noise[:, sample_idx]
-                norm_per_rank = torch.mean(torch.abs(coordinate_noise) ** avg_alpha_at_ckpt, dim=0)
-
-                norm_tensor = norm_per_rank.clone().detach().to(device)
-                dist.all_reduce(norm_tensor, op=dist.ReduceOp.SUM)
-                avg_norm = (norm_tensor / distributed_backend.get_world_size()).item()
-                coordinate_noise_data[sample_idx].append([torch.abs(nabla[sample_idx]).item() ** coordinate_alphas[sample_idx], avg_norm, curr_step])
-
-            N, d = noise.shape
-
-            noise_in_matrix : torch.Tensor = noise.reshape(N, m, n).detach().cpu()
-            nabla_in_matrix = nabla.reshape(m, n)
-            norm_v_per_rank = torch.mean(compute_heavy_tail_norm(noise_in_matrix, v, avg_alpha_at_ckpt), dim=0)
-            norm_v_tensor = norm_v_per_rank.clone().detach().to(device)
-            dist.all_reduce(norm_v_tensor, op=dist.ReduceOp.SUM)
-            avg_norm_v = (norm_v_tensor / distributed_backend.get_world_size()).item()
-            avg_norm_v *= nuclear_norm_of_v ** (avg_alpha_at_ckpt / 2)
-
-            nuclear_norm_of_nabla = torch.linalg.norm(nabla_in_matrix, ord='nuc')
-            v_noise_data.append([nuclear_norm_of_nabla ** avg_alpha_at_ckpt, avg_norm_v, curr_step])
-
-            del noise, nabla, noise_in_matrix, norm_v_tensor
-
-        if distributed_backend.is_master_process():
-            world_size = dist.get_world_size()
-            gather_list = [torch.empty_like(noise_norm) for _ in range(world_size)]
-        else:
-            gather_list = None
-
-        dist.gather(tensor=noise_norm, gather_list=gather_list, dst=0)
-
-        for index in coordinate_norms.keys():
-            norm_at_index = coordinate_norms[index].to(device)
-            if distributed_backend.is_master_process():
-                world_size = dist.get_world_size()
-                gather_list_coord = [torch.empty_like(norm_at_index) for _ in range(world_size)]
-            else:
-                gather_list_coord = None
-
-            dist.gather(tensor=norm_at_index, gather_list=gather_list_coord, dst=0)
-            if is_master:
-                all_noise_norm_coord = torch.cat(gather_list_coord, dim=0)
-                coordinate_norms[index] = all_noise_norm_coord
-        
-        # logging process
-        if is_master:
-            all_noise_norm = torch.cat(gather_list, dim=0)
-            log_dict[f"opt={cfg.opt}_norm_global_itr={step}"] = wandb.Table(
-                data = all_noise_norm.unsqueeze(-1).tolist(),
-                columns = ["norm_val"]
+def _calibrate(samples, coordinates, step, cfg, world_size, master, prefix):
+    estimates, block = alpha_estimates(samples, coordinates, cfg.device)
+    raw = estimates[0]
+    override = getattr(cfg, "noise_p", None)
+    if override is not None and not 1 < override <= 2:
+        raise ValueError("--noise_p must satisfy 1 < p <= 2.")
+    p = override if override is not None else raw
+    in_range = raw is not None and 1 < raw <= 2
+    if master:
+        metadata = {
+            "checkpoint": step,
+            "layer_type": cfg.layer_type,
+            "shape": list(samples.shape[1:]),
+            "coordinates": coordinates,
+            "coordinate_seed": getattr(cfg, "coordinate_seed", 42),
+            "alpha_raw": raw,
+            "alpha_in_range": in_range,
+            "alpha_by_coordinate": dict(zip(coordinates, estimates[1:])),
+            "alpha_block_size": block,
+            "alpha_null_reason": None,
+            "p": p,
+            "p_source": "override" if override is not None else "alpha_raw",
+            "row_epsilon": ROW_EPSILON,
+            "world_size": world_size,
+            "calibration_samples_per_rank": len(samples),
+            "measurement_samples_per_rank": getattr(cfg, "measurement_samples", 256),
+        }
+        if None in estimates:
+            metadata["alpha_null_reason"] = (
+                "no complete nontrivial blocks"
+                if block is None
+                else "zero norm or undefined reciprocal"
             )
-
-            v_noise_map = wandb.Table(
-                data=v_noise_data,
-                columns=["nabla_norm", "noise_norm", "itr"]
+        with Path(f"{prefix}_metadata_itr_{step}.json").open("w") as f:
+            json.dump(metadata, f, indent=2, allow_nan=False)
+        if not in_range:
+            warnings.warn(
+                f"Checkpoint {step}: alpha_raw={raw} outside (1, 2]; "
+                f"empirical p={p} ({metadata['p_source']})."
             )
+    if p is None or p <= 0:
+        raise ValueError(f"Checkpoint {step}: alpha_raw={raw}; specify --noise_p in (1, 2].")
+    return p, raw
 
-            log_dict[f"opt={cfg.opt}_type=v_itr={step}"] = v_noise_map
 
-            for index in coordinate_norms.keys():
-                coord_norm = coordinate_norms[index]
-                log_dict[f"opt={cfg.opt}_norm_idx={index}_itr={step}"] = wandb.Table(
-                    data = coord_norm.unsqueeze(-1).tolist(),
-                    columns= ["norm_val"]
-                )
+def _write_tables(prefix, step, coordinates, hist, curves, use_wandb, p, alpha):
+    if use_wandb:
+        import wandb
 
-            for sample_idx in sample_indexes:
-                coordinate_noise_map = wandb.Table(
-                    data = coordinate_noise_data[sample_idx],
-                    columns = ["nabla_norm", "noise_norm", "itr"]
-                )
+        log = {"step": step, "p": p, "alpha": alpha}
 
-                log_dict[f"opt={cfg.opt}_type=coordinate-{sample_idx}_itr={step}"] = coordinate_noise_map
+    def save(name, columns, rows):
+        path = Path(f"{prefix}_{name}_itr_{step}.csv")
+        with path.open("w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(columns)
+            writer.writerows(rows)
+        if use_wandb:
+            log[path.stem] = wandb.Table(columns=columns, data=rows)
 
-            wandb.log(log_dict)
+    for i, key in enumerate(["v"] + [f"coordinate-{j}" for j in coordinates]):
+        name = "global" if i == 0 else f"idx_{coordinates[i - 1]}"
+        save(f"norm_{name}", ["norm_val"], hist[:, i : i + 1].tolist())
+        save(f"type_{key}", ["nabla_norm", "noise_norm", "itr"], curves[i])
+    if use_wandb:
+        wandb.log(log)
+
+
+def eval_noise(
+    model,
+    opt,
+    datareaders,
+    scheduler,
+    cfg,
+    exp_dir,
+    distributed_backend,
+    noise_reader,
+    save_cnt,
+    sample_idx_num=25,
+    sample_itr=50,
+):
+    """Measure each checkpoint and up to sample_itr - 1 subsequent training states."""
+    sample_itr = getattr(cfg, "sample_itr", sample_itr)
+    sample_idx_num = getattr(cfg, "sample_coordinates", sample_idx_num)
+    if sample_itr < 1 or sample_idx_num < 1:
+        raise ValueError("sample_itr and sample_coordinates must be positive.")
+    train_reader = datareaders["train"]
+    master = distributed_backend.is_master_process()
+    world_size = distributed_backend.get_world_size()
+    output = Path(cfg.noise_output_dir)
+    if master:
+        output.mkdir(parents=True, exist_ok=True)
+    prefix = output / ("opt_" + re.sub(r"[^a-zA-Z0-9_-]", "_", cfg.opt))
+    type_ctx = nullcontext()
+    if torch.device(cfg.device).type == "cuda" and cfg.dtype != "float32":
+        type_ctx = torch.amp.autocast("cuda", dtype=getattr(torch, cfg.dtype))
+
+    steps = getattr(cfg, "noise_steps", None)
+    if steps is None:
+        steps = np.linspace(0, cfg.iterations, num=save_cnt, dtype=int).tolist()
+    for step in dict.fromkeys(steps):
+        if not 0 <= step <= cfg.iterations:
+            raise ValueError(f"Noise checkpoint {step} is outside [0, {cfg.iterations}].")
+        checkpoint = Path(exp_dir) / "ckpts" / f"itr_{step}" / "main.pt"
+        loaded = load_checkpoint(model, opt, scheduler, checkpoint, cfg.device)
+        if loaded != step:
+            raise ValueError(
+                f"Checkpoint {checkpoint} reports iteration {loaded}, expected {step}."
+            )
+        train_reader.set_step(step * cfg.acc_steps)
+        # Keep the noise reader advancing independently of the replayed training reader.
+        stop = min(step + sample_itr, cfg.iterations + 1)
+        for itr in range(step, stop):
+            if itr != step:
+                single_step(model, opt, scheduler, train_reader, type_ctx, distributed_backend, cfg)
+            count = (
+                getattr(cfg, "calibration_samples", 1250)
+                if itr == step
+                else getattr(cfg, "measurement_samples", 256)
+            )
+            samples, mean = sample_gradient(
+                cfg, noise_reader, model, type_ctx, distributed_backend, count
+            )
+            if itr == step:
+                rng = random.Random(getattr(cfg, "coordinate_seed", 42))
+                coordinates = rng.sample(range(mean.numel()), min(sample_idx_num, mean.numel()))
+                p, alpha = _calibrate(samples, coordinates, step, cfg, world_size, master, prefix)
+                hist = histogram_values(samples, coordinates, p, cfg.device)
+                curves = [[] for _ in range(1 + len(coordinates))]
+            values = scatter_values(samples, mean, coordinates, p)
+            for curve, (x, y) in zip(curves, values):
+                curve.append([x, y, itr])
+            del samples, mean
+
+        if master:
+            _write_tables(prefix, step, coordinates, hist, curves, cfg.wandb, p, alpha)

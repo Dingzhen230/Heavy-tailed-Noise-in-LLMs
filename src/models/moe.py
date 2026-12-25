@@ -217,20 +217,7 @@ class ExpertChoiceMoE(nn.Module):
         else:
             raise ValueError(f"Unknown softmax_order: {self.softmax_order}")
 
-        """ this is the full parallel version with einsum """
-        # [num_experts, top_k, num_tokens]
-        # P = F.one_hot(selected_tokens, num_tokens).type_as(inputs_squashed)
-        # # [num_experts, top_k, n_embd]
-        # x_in = torch.matmul(P, inputs_squashed)
-        # # [num_experts, num_tokens, n_embd]
-        # experts_out = torch.stack(
-        #     [expert(x)[0] for expert, x in zip(self.experts, x_in)], dim=0
-        # )
-        # results = torch.einsum("ijl,ij,ijd->ld", P, weights, experts_out)
-
-        """ this is the loop version """
-        # need to loop through experts because of memory growing too large
-        # when doing everything in parallel?
+        # Process experts sequentially to bound peak activation memory.
         results = torch.zeros_like(inputs_squashed)
         for i, expert in enumerate(self.experts):
             # [top_k]

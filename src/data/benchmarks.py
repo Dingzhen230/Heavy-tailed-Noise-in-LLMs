@@ -65,7 +65,6 @@ def get_humaneval(num_proc=10, return_torch=False, pad_to_multiple=1024):
             completion = example["canonical_solution"]
 
             concatenated_text = f"{prompt} \n {completion}"
-            # print(concatenated_text)
             ids = tokenize_with_pad(
                 text=concatenated_text, pad_to_multiple=pad_to_multiple
             )
@@ -160,7 +159,6 @@ def get_kodcode(num_proc=10, return_torch=False, pad_to_multiple=1024):
             answer = example["solution"]
 
             concatenated_text = f"{question}\n{answer}"
-            # print(concatenated_text)
             ids = tokenize_with_pad(
                 text=concatenated_text, pad_to_multiple=pad_to_multiple
             )
@@ -264,7 +262,6 @@ def get_gsm8k(num_proc=10, return_torch=False, pad_to_multiple=1024):
             answer = example["answer"]
 
             concatenated_text = f"{question}\n{answer}"
-            # print(concatenated_text)
             ids = tokenize_with_pad(
                 text=concatenated_text, pad_to_multiple=pad_to_multiple
             )
@@ -354,7 +351,6 @@ def get_mathqa(num_proc=10, return_torch=False, pad_to_multiple=1024):
             answer = choices.get(example["correct"])
 
             concatenated_text = f"{question} {answer}"
-            # print(concatenated_text)
             ids = tokenize_with_pad(
                 text=concatenated_text, pad_to_multiple=pad_to_multiple
             )
@@ -448,7 +444,6 @@ def get_medqa(num_proc=10, return_torch=False, pad_to_multiple=1024):
             answer = example["answer"]
 
             concatenated_text = f"{question} {answer}"
-            # print(concatenated_text)
             ids = tokenize_with_pad(
                 text=concatenated_text, pad_to_multiple=pad_to_multiple
             )
@@ -543,7 +538,6 @@ def get_arc_easy(num_proc=10, return_torch=False, pad_to_multiple=1024):
             )
 
             concatenated_text = f"{question} {answer}"
-            # print(concatenated_text)
             ids = tokenize_with_pad(
                 text=concatenated_text, pad_to_multiple=pad_to_multiple
             )
@@ -634,7 +628,6 @@ def get_arc_challenge(num_proc=10, return_torch=False, pad_to_multiple=1024):
             )
 
             concatenated_text = f"{question} {answer}"
-            # print(concatenated_text)
             ids = tokenize_with_pad(
                 text=concatenated_text, pad_to_multiple=pad_to_multiple
             )
@@ -720,7 +713,6 @@ def get_hellaswag(num_proc=10, return_torch=False, pad_to_multiple=1024):
             ending_options = example["endings"]
             answer = ending_options[int(example["label"])]
             concatenated_text = f"{context} {answer}"
-            # print(concatenated_text)
             ids = tokenize_with_pad(
                 text=concatenated_text, pad_to_multiple=pad_to_multiple
             )
@@ -809,7 +801,6 @@ def get_logiqa(num_proc=10, return_torch=False, pad_to_multiple=1024):
             options = example["options"]
             answer = options[correct_option]
             concatenated_text = f"{context} {query} {answer}"
-            # concatenated_text = f"Context: {context} Query: {query} Answer: {answer}" # TODO : try this ?
             ids = tokenize_with_pad(
                 text=concatenated_text, pad_to_multiple=pad_to_multiple
             )
@@ -981,9 +972,7 @@ def get_sciq(num_proc=10, return_torch=False, pad_to_multiple=1024):
             """
             question = example["question"]
             answer = example["correct_answer"]
-            # explanation = example.get('support', '')  # Explanation text (optional)
             explantation = example["support"]
-            # concatenated_text = f"Question: {question} Answer: {answer} {explantation}" #TODO: Try this?
             concatenated_text = f"{explantation}{question}{answer}"
             ids = tokenize_with_pad(
                 text=concatenated_text, pad_to_multiple=pad_to_multiple

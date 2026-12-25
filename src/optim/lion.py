@@ -1,6 +1,19 @@
-"""
-Here is an original implementation of Lion. 
-Source: https://github.com/google/automl/tree/master/lion
+# Copyright 2023 Google Research. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Lion adapted from https://github.com/google/automl/tree/master/lion.
+
+The experiment initializes momentum with the first observed gradient.
 """
 
 import torch
@@ -16,8 +29,7 @@ class Lion(torch.optim.Optimizer):
           params (iterable): iterable of parameters to optimize or dicts defining
             parameter groups
           lr (float, optional): learning rate (default: 1e-4)
-          betas (Tuple[float, float], optional): coefficients used for computing
-            running averages of gradient and its square (default: (0.9, 0.99))
+          betas (Tuple[float, float]): blending factors for the update and stored EMA.
           weight_decay (float, optional): weight decay coefficient (default: 0)
         """
 
@@ -51,25 +63,18 @@ class Lion(torch.optim.Optimizer):
                 if p.grad is None:
                     continue
 
-                # Perform stepweight decay
-                p.data.mul_(1 - group["lr"] * group["weight_decay"])
-
+                p.mul_(1 - group["lr"] * group["weight_decay"])
                 grad = p.grad
                 state = self.state[p]
-                # State initialization
-                if len(state) == 0:
-                    # Exponential moving average of gradient values
-                    state["exp_avg"] = torch.zeros_like(p)
-
-                exp_avg = state["exp_avg"]
-                beta1, beta2 = group["betas"]
-
-                # Weight update
-                update = exp_avg * beta1 + grad * (1 - beta1)
-
-                p.add_(update.sign_(), alpha=-group["lr"])
-
-                # Decay the momentum running average coefficient
-                exp_avg.mul_(beta2).add_(grad, alpha=1 - beta2)
+                if "exp_avg" not in state:
+                    # m0 = g1: the first pre-sign direction and m1 both equal g1.
+                    state["exp_avg"] = grad.clone()
+                    update = grad
+                else:
+                    exp_avg = state["exp_avg"]
+                    beta1, beta2 = group["betas"]
+                    update = exp_avg * beta1 + grad * (1 - beta1)
+                    exp_avg.mul_(beta2).add_(grad, alpha=1 - beta2)
+                p.add_(update.sign(), alpha=-group["lr"])
 
         return loss

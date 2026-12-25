@@ -17,7 +17,6 @@ Main differences of Llama from GPT2:
 
 import math
 
-import tiktoken
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
@@ -161,7 +160,6 @@ class MuPLlama(GPTBase):
         assert config.vocab_size is not None
         assert config.sequence_length is not None
         self.config = config
-        self.tokenizer = tiktoken.get_encoding("gpt2")
 
         # create the token and position embeddings
         self.head_dim = config.n_embd // config.n_head
@@ -177,10 +175,6 @@ class MuPLlama(GPTBase):
         )
 
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
-        # with weight tying when using torch.compile() some warnings get generated:
-        # "UserWarning: functional_call was passed multiple values for tied weights.
-        # This behavior is deprecated and will be an error in future versions"
-        # not 100% sure what this is, so far seems to be harmless. TODO investigate
         if not config.untied_embeds:
             self.transformer.wte.weight = (
                 self.lm_head.weight

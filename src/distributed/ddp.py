@@ -2,8 +2,7 @@ import math
 import os
 from contextlib import contextmanager
 
-from torch.distributed import (destroy_process_group, get_world_size,
-                               init_process_group)
+from torch.distributed import destroy_process_group, get_world_size, init_process_group
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 from .backend import DistributedBackend
@@ -23,28 +22,26 @@ class DataParallelDistributedBackend(DistributedBackend):
         if effective_batch_size % world_size != 0:
             raise ValueError(
                 f"Effective batch size "
-                "{effective_batch_size} is not divisible "
-                "by the world size {world_size}."
+                f"{effective_batch_size} is not divisible "
+                f"by the world size {world_size}."
             )
         acc_steps_div = math.gcd(args.acc_steps, world_size)
         args.acc_steps = args.acc_steps // acc_steps_div
         args.batch_size = args.batch_size // (world_size // acc_steps_div)
         args.device = f"cuda:{self.local_rank}"
         args.seed = args.seed + self.local_rank
-        args.data_seed = args.data_seed
         return args
 
     def transform_model(self, model):
         return DDP(model, device_ids=[self.local_rank])
 
     @contextmanager
-    def get_context_for_microstep_forward(
-        self, model, microstep_idx, gradient_accumulation_steps
-    ):
-        model.require_backward_grad_sync = (
-            microstep_idx == gradient_accumulation_steps - 1
-        )
-        yield
+    def get_context_for_microstep_forward(self, model, microstep_idx, gradient_accumulation_steps):
+        if microstep_idx == gradient_accumulation_steps - 1:
+            yield
+        else:
+            with model.no_sync():
+                yield
 
     def is_master_process(self) -> bool:
         return self.rank == 0

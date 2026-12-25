@@ -3,7 +3,6 @@ from copy import deepcopy
 from pathlib import Path
 
 import torch
-import wandb
 
 from .utils import eval
 
@@ -148,6 +147,7 @@ def eval_wa(
         )
 
         if cfg.wandb:
+            import wandb
             if curr_iter == cfg.iterations or full_eval:
                 logs = {
                     "iter": curr_iter,
@@ -199,6 +199,7 @@ def eval_wa(
         print(f"WA Eval: {[(h, f'{l:0.3e}') for (l,h) in losses]}")
 
         if cfg.wandb:
+            import wandb
             if curr_iter == cfg.iterations or full_eval:
                 logs = {
                     "iter": curr_iter,
@@ -267,12 +268,6 @@ class ExponentialWeightAverager:
 
         self.count += 1
 
-        # if self.count % self.horizon == 0 and is_master_rank:
-        #     torch.save(
-        #         self.module.to(dtype=torch.bfloat16).state_dict(),
-        #         self.save_dir / f"{self.count}.pt",
-        #     )
-        #     self.num_saved += 1
 
     def get_latest_like(self, model):
         # Return model for latest completed period
@@ -316,6 +311,7 @@ def eval_ewa(
     )
 
     if cfg.wandb:
+        import wandb
         if curr_iter == cfg.iterations or full_eval:
             logs = {
                 "iter": curr_iter,
